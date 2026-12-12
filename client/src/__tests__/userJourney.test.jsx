@@ -262,6 +262,11 @@ function installContractAdapter() {
   return db;
 }
 
+async function pasteText(user, input, text) {
+  await user.click(input);
+  await user.paste(text);
+}
+
 describe('Complete TaskFlow User Journey (Frontend)', () => {
   let db;
 
@@ -272,7 +277,8 @@ describe('Complete TaskFlow User Journey (Frontend)', () => {
   });
 
   it('walks through registration, project creation, task assignment, Kanban move, comments, issue resolution, and 401 expiry redirect', async () => {
-    const user = userEvent.setup();
+    // Keep key events, but skip a zero-delay timer between every character in this long journey.
+    const user = userEvent.setup({ delay: null });
     render(<App />);
 
     // 1. Unauthenticated /dashboard redirects to /login
@@ -298,9 +304,9 @@ describe('Complete TaskFlow User Journey (Frontend)', () => {
     await user.click(await screen.findByRole('button', { name: /new project/i }));
 
     const projDialog = screen.getByRole('dialog');
-    await user.type(within(projDialog).getByLabelText(/project name/i), 'Core Platform');
-    await user.type(within(projDialog).getByLabelText(/project key/i), 'CORE');
-    await user.type(within(projDialog).getByLabelText(/description/i), 'Core MERN backend & UI');
+    await pasteText(user, within(projDialog).getByLabelText(/project name/i), 'Core Platform');
+    await pasteText(user, within(projDialog).getByLabelText(/project key/i), 'CORE');
+    await pasteText(user, within(projDialog).getByLabelText(/description/i), 'Core MERN backend & UI');
     await user.click(within(projDialog).getByRole('button', { name: /create project/i }));
 
     expect(await screen.findByText('Core Platform')).toBeInTheDocument();
@@ -311,7 +317,7 @@ describe('Complete TaskFlow User Journey (Frontend)', () => {
     await user.click(screen.getByRole('link', { name: /^tasks$/i }));
     await user.click(await screen.findByRole('button', { name: /new task/i }));
 
-    await user.type(screen.getByLabelText(/^title$/i), 'Implement Kanban drag and drop');
+    await pasteText(user, screen.getByLabelText(/^title$/i), 'Implement Kanban drag and drop');
     await user.selectOptions(screen.getByLabelText(/^priority$/i), 'high');
     await user.selectOptions(screen.getByLabelText(/^assignee$/i), 'u1');
     await user.click(screen.getByRole('button', { name: /create task/i }));
@@ -329,7 +335,7 @@ describe('Complete TaskFlow User Journey (Frontend)', () => {
     // Open task detail modal & add comment
     await user.click(screen.getByRole('button', { name: 'Implement Kanban drag and drop' }));
     const commentBox = await screen.findByLabelText(/add a comment/i);
-    await user.type(commentBox, 'Verified Kanban transitions and state sync.');
+    await pasteText(user, commentBox, 'Verified Kanban transitions and state sync.');
     await user.click(screen.getByRole('button', { name: /post comment/i }));
     expect(await screen.findByText('Verified Kanban transitions and state sync.')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /close modal/i }));
@@ -341,8 +347,8 @@ describe('Complete TaskFlow User Journey (Frontend)', () => {
     await user.click(within(issueHeader).getByRole('button', { name: /report issue/i }));
 
     const createDialog = await screen.findByRole('dialog');
-    await user.type(within(createDialog).getByLabelText(/^title$/i), 'Mobile header wraps awkwardly');
-    await user.type(within(createDialog).getByLabelText(/description/i), 'Topbar overflows at 360px width');
+    await pasteText(user, within(createDialog).getByLabelText(/^title$/i), 'Mobile header wraps awkwardly');
+    await pasteText(user, within(createDialog).getByLabelText(/description/i), 'Topbar overflows at 360px width');
     await user.selectOptions(within(createDialog).getByLabelText(/severity/i), 'high');
     await user.selectOptions(within(createDialog).getByLabelText(/linked task/i), 't1');
     await user.click(within(createDialog).getByRole('button', { name: /submit issue/i }));
@@ -356,7 +362,7 @@ describe('Complete TaskFlow User Journey (Frontend)', () => {
     await user.click(within(updateDialog).getByRole('button', { name: /update issue/i }));
     expect(await screen.findByText(/resolution notes are required/i)).toBeInTheDocument();
 
-    await user.type(within(updateDialog).getByLabelText(/resolution notes/i), 'Added flex-wrap and responsive padding.');
+    await pasteText(user, within(updateDialog).getByLabelText(/resolution notes/i), 'Added flex-wrap and responsive padding.');
     await user.click(within(updateDialog).getByRole('button', { name: /update issue/i }));
 
     expect(await screen.findByText(/Resolution: Added flex-wrap and responsive padding\./i)).toBeInTheDocument();
