@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "nodemon src/server.js",
     "start": "node src/server.js",
+    "reconcile:kanban": "node src/scripts/reconcileKanban.js",
     "test": "jest --runInBand"
   },
   "dependencies": {

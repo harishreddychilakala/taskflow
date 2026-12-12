@@ -5,6 +5,7 @@ const Issue = require('../models/issue.model');
 const AppError = require('../utils/AppError');
 const { escapeRegex } = require('../utils/sanitize');
 const { assertAssigneeIsMember } = require('./project.service');
+const { runWithKanbanLock } = require('./kanbanLock.service');
 
 const SORT_FIELD_MAP = {
   position: 'position',
@@ -70,6 +71,85 @@ async function populateTask(taskOrId) {
     .populate('reporter', 'name email avatarColor');
 }
 
+async function withKanbanMutation(projectId, operation) {
+  return runWithKanbanLock(projectId, operation);
+}
+
+function sessionOptions(session) {
+  return session ? { session } : {};
+}
+
+function withSession(query, session) {
+  return session ? query.session(session) : query;
+}
+
+async function loadColumn(projectId, status, session, excludedTaskId = null) {
+  const filter = { project: projectId, status };
+  if (excludedTaskId) filter._id = { $ne: excludedTaskId };
+  return withSession(Task.find(filter), session).sort({ position: 1, createdAt: 1, _id: 1 });
+}
+
+async function writeContiguousPositions(tasks, projectId, session, verifyLock) {
+  if (tasks.length === 0) return;
+
+  const maxPosition = Math.max(-1, ...tasks.map((task) => task.position ?? -1));
+  for (let index = 0; index < tasks.length; index += 1) {
+    await verifyLock();
+    await Task.updateOne(
+      { _id: tasks[index]._id, project: projectId },
+      { $set: { position: maxPosition + index + 1 } },
+      sessionOptions(session)
+    );
+  }
+
+  for (let index = 0; index < tasks.length; index += 1) {
+    await verifyLock();
+    await Task.updateOne(
+      { _id: tasks[index]._id, project: projectId },
+      { $set: { position: index } },
+      sessionOptions(session)
+    );
+  }
+}
+
+async function moveTaskWhileLocked(projectId, task, status, position, context) {
+  const { session, verifyLock } = context;
+  const previousStatus = task.status;
+
+  if (previousStatus === status) {
+    const column = await loadColumn(projectId, status, session);
+    const reordered = column.filter((item) => item._id.toString() !== task._id.toString());
+    const targetPosition = Math.max(0, Math.min(position, reordered.length));
+    reordered.splice(targetPosition, 0, task);
+    await writeContiguousPositions(reordered, projectId, session, verifyLock);
+    return;
+  }
+
+  const sourceTasks = await loadColumn(projectId, previousStatus, session, task._id);
+  const destinationTasks = await loadColumn(projectId, status, session);
+  const targetPosition = Math.max(0, Math.min(position, destinationTasks.length));
+  const reorderedDestination = [...destinationTasks];
+  reorderedDestination.splice(targetPosition, 0, task);
+
+  const destinationMax = Math.max(-1, ...destinationTasks.map((item) => item.position ?? -1));
+  const completedAt = status === 'completed' ? new Date() : null;
+  await verifyLock();
+  await Task.updateOne(
+    { _id: task._id, project: projectId, status: previousStatus },
+    {
+      $set: {
+        status,
+        position: destinationMax + 1,
+        completedAt,
+      },
+    },
+    sessionOptions(session)
+  );
+
+  await writeContiguousPositions(sourceTasks, projectId, session, verifyLock);
+  await writeContiguousPositions(reorderedDestination, projectId, session, verifyLock);
+}
+
 async function listTasks({ projectId, query, currentUserId }) {
   let projectScope = projectId;
 
@@ -122,34 +202,50 @@ async function listTasks({ projectId, query, currentUserId }) {
 async function createTask(project, reporterId, payload) {
   assertAssigneeIsMember(project, payload.assignee);
 
-  const updatedProject = await Project.findByIdAndUpdate(
-    project._id,
-    { $inc: { taskCounter: 1 } },
-    { new: true }
-  );
+  const taskId = await withKanbanMutation(project._id, async ({ session, verifyLock }) => {
+    await verifyLock();
+    const updatedProject = await Project.findByIdAndUpdate(
+      project._id,
+      { $inc: { taskCounter: 1 } },
+      { new: true, ...sessionOptions(session) }
+    );
+    if (!updatedProject) {
+      throw new AppError('Project not found', 404, 'NOT_FOUND');
+    }
+    const status = payload.status || 'todo';
+    const column = await loadColumn(project._id, status, session);
+    await writeContiguousPositions(
+      column,
+      project._id,
+      session,
+      verifyLock
+    );
+    const position = column.length;
 
-  const key = `${updatedProject.key}-${updatedProject.taskCounter}`;
-  const position = await Task.countDocuments({
-    project: project._id,
-    status: payload.status || 'todo',
+    await verifyLock();
+    const [task] = await Task.create(
+      [
+        {
+          project: project._id,
+          key: `${updatedProject.key}-${updatedProject.taskCounter}`,
+          title: payload.title,
+          description: payload.description,
+          status,
+          priority: payload.priority || 'medium',
+          position,
+          assignee: payload.assignee || null,
+          reporter: reporterId,
+          dueDate: payload.dueDate || null,
+          tags: payload.tags || [],
+          completedAt: status === 'completed' ? new Date() : null,
+        },
+      ],
+      sessionOptions(session)
+    );
+    return task._id;
   });
 
-  const task = await Task.create({
-    project: project._id,
-    key,
-    title: payload.title,
-    description: payload.description,
-    status: payload.status || 'todo',
-    priority: payload.priority || 'medium',
-    position,
-    assignee: payload.assignee || null,
-    reporter: reporterId,
-    dueDate: payload.dueDate || null,
-    tags: payload.tags || [],
-    completedAt: payload.status === 'completed' ? new Date() : null,
-  });
-
-  return populateTask(task);
+  return populateTask(taskId);
 }
 
 async function getTaskById(projectId, taskId) {
@@ -170,11 +266,33 @@ async function getTaskById(projectId, taskId) {
 }
 
 async function updateTask(project, taskId, updates) {
-  const task = await Task.findOne({ _id: taskId, project: project._id });
-  if (!task) {
-    throw new AppError('Task not found in this project', 404, 'NOT_FOUND');
-  }
+  await withKanbanMutation(project._id, async (context) => {
+    const currentTask = await withSession(
+      Task.findOne({ _id: taskId, project: project._id }),
+      context.session
+    );
+    if (!currentTask) {
+      throw new AppError('Task not found in this project', 404, 'NOT_FOUND');
+    }
 
+    const metadata = { ...updates };
+    delete metadata.status;
+    await applyTaskUpdates(project, currentTask, metadata, context.session, context.verifyLock);
+
+    if (updates.status !== undefined && updates.status !== currentTask.status) {
+      await moveTaskWhileLocked(
+        project._id,
+        currentTask,
+        updates.status,
+        Number.MAX_SAFE_INTEGER,
+        context
+      );
+    }
+  });
+  return populateTask(taskId);
+}
+
+async function applyTaskUpdates(project, task, updates, session = null, verifyLock = async () => {}) {
   if (updates.assignee !== undefined) {
     assertAssigneeIsMember(project, updates.assignee);
     task.assignee = updates.assignee;
@@ -186,89 +304,56 @@ async function updateTask(project, taskId, updates) {
   if (updates.dueDate !== undefined) task.dueDate = updates.dueDate;
   if (updates.tags !== undefined) task.tags = updates.tags;
 
-  if (updates.status !== undefined && updates.status !== task.status) {
-    task.status = updates.status;
-    task.completedAt = updates.status === 'completed' ? new Date() : null;
-  }
-
-  await task.save();
-  return populateTask(task);
+  await verifyLock();
+  if (session) await task.save({ session });
+  else await task.save();
 }
 
 async function moveTask(projectId, taskId, { status, position }) {
-  const task = await Task.findOne({ _id: taskId, project: projectId });
-  if (!task) {
-    throw new AppError('Task not found in this project', 404, 'NOT_FOUND');
-  }
-
-  const previousStatus = task.status;
-
-  if (previousStatus === status) {
-    const columnTasks = await Task.find({ project: projectId, status }).sort({
-      position: 1,
-      createdAt: 1,
-    });
-    const reordered = columnTasks.filter((t) => t._id.toString() !== taskId.toString());
-    const clampedIndex = Math.max(0, Math.min(position, reordered.length));
-    reordered.splice(clampedIndex, 0, task);
-
-    await Promise.all(
-      reordered.map((item, idx) =>
-        Task.updateOne({ _id: item._id }, { $set: { position: idx } })
-      )
+  await withKanbanMutation(projectId, async (context) => {
+    const task = await withSession(
+      Task.findOne({ _id: taskId, project: projectId }),
+      context.session
     );
-  } else {
-    const [sourceTasks, targetTasks] = await Promise.all([
-      Task.find({ project: projectId, status: previousStatus, _id: { $ne: taskId } }).sort({
-        position: 1,
-        createdAt: 1,
-      }),
-      Task.find({ project: projectId, status }).sort({ position: 1, createdAt: 1 }),
-    ]);
+    if (!task) {
+      throw new AppError('Task not found in this project', 404, 'NOT_FOUND');
+    }
 
-    const clampedIndex = Math.max(0, Math.min(position, targetTasks.length));
-    task.status = status;
-    task.completedAt = status === 'completed' ? new Date() : null;
-    targetTasks.splice(clampedIndex, 0, task);
-
-    const ops = [
-      ...sourceTasks.map((item, idx) =>
-        Task.updateOne({ _id: item._id }, { $set: { position: idx } })
-      ),
-      ...targetTasks.map((item, idx) =>
-        Task.updateOne(
-          { _id: item._id },
-          {
-            $set: {
-              position: idx,
-              ...(item._id.toString() === taskId.toString()
-                ? { status, completedAt: task.completedAt }
-                : {}),
-            },
-          }
-        )
-      ),
-    ];
-
-    await Promise.all(ops);
-  }
-
+    await moveTaskWhileLocked(projectId, task, status, position, context);
+  });
   return populateTask(taskId);
 }
 
 async function deleteTask(projectId, taskId) {
-  const task = await Task.findOneAndDelete({ _id: taskId, project: projectId });
-  if (!task) {
-    throw new AppError('Task not found in this project', 404, 'NOT_FOUND');
-  }
+  await withKanbanMutation(projectId, async (context) => {
+    const task = await withSession(Task.findOne({ _id: taskId, project: projectId }), context.session);
+    if (!task) {
+      throw new AppError('Task not found in this project', 404, 'NOT_FOUND');
+    }
 
-  await Promise.all([
-    Comment.deleteMany({ targetType: 'task', targetId: taskId }),
-    Issue.updateMany(
+    const sourceTasks = await loadColumn(projectId, task.status, context.session, taskId);
+    await context.verifyLock();
+    await withSession(
+      Task.findOneAndDelete({ _id: taskId, project: projectId }),
+      context.session
+    );
+    await writeContiguousPositions(
+      sourceTasks,
+      projectId,
+      context.session,
+      context.verifyLock
+    );
+
+    await Comment.deleteMany(
+      { targetType: 'task', targetId: taskId },
+      sessionOptions(context.session)
+    );
+    await Issue.updateMany(
       { project: projectId, linkedTask: taskId },
-      { $set: { linkedTask: null } }
-    ),
-  ]);
+      { $set: { linkedTask: null } },
+      sessionOptions(context.session)
+    );
+  });
 }
 
 module.exports = {

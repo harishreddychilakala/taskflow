@@ -34,11 +34,22 @@ function getByPath(obj, path) {
   }, obj);
 }
 
+function setByPath(obj, path, value) {
+  const parts = path.split('.');
+  let current = obj;
+  for (const part of parts.slice(0, -1)) {
+    if (!current[part] || typeof current[part] !== 'object') current[part] = {};
+    current = current[part];
+  }
+  current[parts[parts.length - 1]] = value;
+}
+
 function matchesCondition(actual, expected) {
   if (expected instanceof RegExp) {
     return typeof actual === 'string' && expected.test(actual);
   }
   if (expected && typeof expected === 'object' && !(expected instanceof mongoose.Types.ObjectId) && !(expected instanceof Date)) {
+    if ('$exists' in expected && (actual !== undefined) !== expected.$exists) return false;
     if ('$in' in expected) {
       const list = expected.$in.map((v) => toIdStr(v));
       if (Array.isArray(actual)) {
@@ -46,17 +57,20 @@ function matchesCondition(actual, expected) {
       }
       return list.includes(toIdStr(actual));
     }
+    if ('$lte' in expected && !(actual && new Date(actual) <= new Date(expected.$lte))) return false;
+    if ('$gt' in expected && !(actual && new Date(actual) > new Date(expected.$gt))) return false;
     if ('$ne' in expected) {
       const neVal = expected.$ne === null ? null : toIdStr(expected.$ne);
       const actVal = actual === null || actual === undefined ? null : toIdStr(actual);
       if ('$lt' in expected) {
         return actVal !== neVal && actual && new Date(actual) < new Date(expected.$lt);
       }
-      return actVal !== neVal;
+      if (actVal === neVal) return false;
     }
     if ('$lt' in expected) {
-      return actual && new Date(actual) < new Date(expected.$lt);
+      if (!(actual && new Date(actual) < new Date(expected.$lt))) return false;
     }
+    return true;
   }
 
   if (Array.isArray(actual)) {
@@ -222,6 +236,10 @@ class QueryBuilder {
     return this;
   }
 
+  session() {
+    return this;
+  }
+
   lean() {
     this._lean = true;
     return this;
@@ -229,6 +247,12 @@ class QueryBuilder {
 
   _execute() {
     const rows = STORE[this.modelName].filter((d) => matchesFilter(d, this.filter));
+    if (this.mode === 'delete') {
+      if (rows.length === 0) return null;
+      const index = STORE[this.modelName].indexOf(rows[0]);
+      const [removed] = STORE[this.modelName].splice(index, 1);
+      return wrapDoc(removed, this.modelName);
+    }
     if (this.mode === 'one') {
       if (rows.length === 0) return null;
       return wrapDoc(rows[0], this.modelName, {
@@ -278,12 +302,31 @@ function attachModelMock(Model, modelName, defaultsFn) {
   jest
     .spyOn(Model, 'findById')
     .mockImplementation((id) => new QueryBuilder(modelName, 'one', { _id: id }));
+  jest.spyOn(Model, 'findOneAndUpdate').mockImplementation(async (filter, update = {}) => {
+    const item = STORE[modelName].find((record) => matchesFilter(record, filter));
+    if (!item) return null;
+    if (update.$inc) {
+      for (const [path, value] of Object.entries(update.$inc)) {
+        setByPath(item, path, (getByPath(item, path) || 0) + value);
+      }
+    }
+    if (update.$set) {
+      for (const [path, value] of Object.entries(update.$set)) setByPath(item, path, value);
+    }
+    item.updatedAt = new Date();
+    return wrapDoc(item, modelName);
+  });
 
   jest.spyOn(Model, 'countDocuments').mockImplementation(async (filter = {}) => {
     return STORE[modelName].filter((d) => matchesFilter(d, filter)).length;
   });
 
   jest.spyOn(Model, 'create').mockImplementation(async (payload) => {
+    if (Array.isArray(payload)) {
+      const created = [];
+      for (const item of payload) created.push(await Model.create(item));
+      return created;
+    }
     const now = new Date();
     const record = {
       _id: newId(),
@@ -335,17 +378,21 @@ function attachModelMock(Model, modelName, defaultsFn) {
     return wrapDoc(removed, modelName);
   });
 
-  jest.spyOn(Model, 'findOneAndDelete').mockImplementation(async (filter) => {
-    const idx = STORE[modelName].findIndex((d) => matchesFilter(d, filter));
-    if (idx === -1) return null;
-    const [removed] = STORE[modelName].splice(idx, 1);
-    return wrapDoc(removed, modelName);
-  });
+  jest
+    .spyOn(Model, 'findOneAndDelete')
+    .mockImplementation((filter) => new QueryBuilder(modelName, 'delete', filter));
 
   jest.spyOn(Model, 'updateOne').mockImplementation(async (filter, update = {}) => {
     const item = STORE[modelName].find((d) => matchesFilter(d, filter));
     if (!item) return { modifiedCount: 0 };
-    if (update.$set) Object.assign(item, update.$set);
+    if (update.$set) {
+      for (const [path, value] of Object.entries(update.$set)) setByPath(item, path, value);
+    }
+    if (update.$inc) {
+      for (const [path, value] of Object.entries(update.$inc)) {
+        setByPath(item, path, (getByPath(item, path) || 0) + value);
+      }
+    }
     item.updatedAt = new Date();
     return { modifiedCount: 1 };
   });
@@ -399,6 +446,9 @@ function installInMemoryModels() {
     })),
     taskCounter: 0,
     issueCounter: 0,
+    kanbanFence: p.kanbanFence || 0,
+    kanbanLock: p.kanbanLock || { owner: null, expiresAt: null },
+    kanbanRevision: p.kanbanRevision || 0,
   }));
 
   attachModelMock(Task, 'Task', (p) => ({
