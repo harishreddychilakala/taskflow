@@ -68,6 +68,24 @@ const projectSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    kanbanFence: {
+      type: Number,
+      default: 0,
+    },
+    kanbanLock: {
+      owner: {
+        type: String,
+        default: null,
+      },
+      expiresAt: {
+        type: Date,
+        default: null,
+      },
+    },
+    kanbanRevision: {
+      type: Number,
+      default: 0,
+    },
   },
   {
     timestamps: true,

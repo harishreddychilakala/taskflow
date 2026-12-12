@@ -107,4 +107,165 @@ describe('Module 4: Tasks & Kanban Filtering API', () => {
       .set('Authorization', `Bearer ${owner.token}`);
     expect(ownerDelete.status).toBe(200);
   });
+
+  it('keeps positions contiguous across edits, same-column and cross-column moves, and deletion', async () => {
+    const owner = await registerUser('Board Owner', 'board-owner@taskflow.dev');
+    const projectRes = await request(app)
+      .post('/api/v1/projects')
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({ name: 'Board Ordering', key: 'BOARD' });
+    const projectId = projectRes.body.data.project._id;
+
+    async function createTask(title) {
+      return request(app)
+        .post(`/api/v1/projects/${projectId}/tasks`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .send({ title });
+    }
+
+    async function getPositions(status) {
+      const response = await request(app)
+        .get(`/api/v1/projects/${projectId}/tasks?sortBy=position&order=asc`)
+        .set('Authorization', `Bearer ${owner.token}`);
+      expect(response.status).toBe(200);
+      return response.body.data.tasks
+        .filter((task) => task.status === status)
+        .map((task) => task.position);
+    }
+
+    const first = await createTask('First ordered task');
+    const second = await createTask('Second ordered task');
+    const third = await createTask('Third ordered task');
+    const firstId = first.body.data.task._id;
+    const secondId = second.body.data.task._id;
+    const thirdId = third.body.data.task._id;
+
+    expect(await getPositions('todo')).toEqual([0, 1, 2]);
+
+    const editSecond = await request(app)
+      .patch(`/api/v1/projects/${projectId}/tasks/${secondId}`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({ status: 'in_progress' });
+    expect(editSecond.status).toBe(200);
+    expect(await getPositions('todo')).toEqual([0, 1]);
+    expect(await getPositions('in_progress')).toEqual([0]);
+
+    const editThird = await request(app)
+      .patch(`/api/v1/projects/${projectId}/tasks/${thirdId}`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({ status: 'in_progress' });
+    expect(editThird.status).toBe(200);
+    expect(await getPositions('in_progress')).toEqual([0, 1]);
+
+    const reorder = await request(app)
+      .patch(`/api/v1/projects/${projectId}/tasks/${secondId}/move`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({ status: 'in_progress', position: 1 });
+    expect(reorder.status).toBe(200);
+    const orderedProgressTasks = await request(app)
+      .get(`/api/v1/projects/${projectId}/tasks?status=in_progress&sortBy=position&order=asc`)
+      .set('Authorization', `Bearer ${owner.token}`);
+    expect(orderedProgressTasks.body.data.tasks.map((task) => task._id)).toEqual([
+      thirdId,
+      secondId,
+    ]);
+
+    const crossColumnMove = await request(app)
+      .patch(`/api/v1/projects/${projectId}/tasks/${secondId}/move`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({ status: 'todo', position: 1 });
+    expect(crossColumnMove.status).toBe(200);
+    expect(await getPositions('in_progress')).toEqual([0]);
+    expect(crossColumnMove.body.data.task.position).toBe(1);
+    expect(await getPositions('todo')).toEqual([0, 1]);
+
+    const removeFirst = await request(app)
+      .delete(`/api/v1/projects/${projectId}/tasks/${firstId}`)
+      .set('Authorization', `Bearer ${owner.token}`);
+    expect(removeFirst.status).toBe(200);
+    expect(await getPositions('todo')).toEqual([0]);
+
+    const fourth = await createTask('Fourth ordered task');
+    expect(fourth.status).toBe(201);
+    expect(fourth.body.data.task.position).toBe(1);
+    expect(await getPositions('todo')).toEqual([0, 1]);
+  });
+
+  it('serializes concurrent moves in a shared column and rejects invalid statuses', async () => {
+    const owner = await registerUser('Concurrent Owner', 'concurrent-owner@taskflow.dev');
+    const projectRes = await request(app)
+      .post('/api/v1/projects')
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({ name: 'Concurrent Board', key: 'CONC' });
+    expect(projectRes.status).toBe(201);
+    const projectId = projectRes.body.data.project._id;
+
+    async function createTask(title) {
+      return request(app)
+        .post(`/api/v1/projects/${projectId}/tasks`)
+        .set('Authorization', `Bearer ${owner.token}`)
+        .send({ title });
+    }
+
+    async function positions(status) {
+      const response = await request(app)
+        .get(`/api/v1/projects/${projectId}/tasks?status=${status}&sortBy=position&order=asc`)
+        .set('Authorization', `Bearer ${owner.token}`);
+      expect(response.status).toBe(200);
+      return response.body.data.tasks.map((task) => task.position);
+    }
+
+    const tasks = await Promise.all([
+      createTask('Concurrent task one'),
+      createTask('Concurrent task two'),
+      createTask('Concurrent task three'),
+    ]);
+    const taskIds = tasks.map((response) => response.body.data.task._id);
+
+    const transitions = await Promise.all(
+      taskIds.slice(0, 2).map((taskId) =>
+        request(app)
+          .patch(`/api/v1/projects/${projectId}/tasks/${taskId}`)
+          .set('Authorization', `Bearer ${owner.token}`)
+          .send({ status: 'in_progress' })
+      )
+    );
+    expect(transitions.map((response) => response.status)).toEqual([200, 200]);
+    expect(await positions('todo')).toEqual([0]);
+    expect(await positions('in_progress')).toEqual([0, 1]);
+
+    const invalidTransition = await request(app)
+      .patch(`/api/v1/projects/${projectId}/tasks/${taskIds[2]}`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({ status: 'not-a-status' });
+    expect(invalidTransition.status).toBe(400);
+
+    const thirdTransition = await request(app)
+      .patch(`/api/v1/projects/${projectId}/tasks/${taskIds[2]}`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({ status: 'in_progress' });
+    expect(thirdTransition.status).toBe(200);
+    expect(await positions('in_progress')).toEqual([0, 1, 2]);
+
+    const reorders = await Promise.all(
+      taskIds.slice(0, 2).map((taskId, index) =>
+        request(app)
+          .patch(`/api/v1/projects/${projectId}/tasks/${taskId}/move`)
+          .set('Authorization', `Bearer ${owner.token}`)
+          .send({ status: 'in_progress', position: index })
+      )
+    );
+    expect(reorders.map((response) => response.status)).toEqual([200, 200]);
+    expect(await positions('in_progress')).toEqual([0, 1, 2]);
+
+    const deletions = await Promise.all(
+      taskIds.slice(0, 2).map((taskId) =>
+        request(app)
+          .delete(`/api/v1/projects/${projectId}/tasks/${taskId}`)
+          .set('Authorization', `Bearer ${owner.token}`)
+      )
+    );
+    expect(deletions.map((response) => response.status)).toEqual([200, 200]);
+    expect(await positions('in_progress')).toEqual([0]);
+  });
 });
